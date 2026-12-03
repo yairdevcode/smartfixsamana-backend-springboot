@@ -3,7 +3,6 @@ package com.smartfixsamana.controllers;
 import java.util.List;
 import java.util.Map;
 import java.util.HashMap;
-import java.util.Optional;
 
 
 import org.springframework.data.domain.Page;
@@ -52,10 +51,10 @@ public class CustomerController {
     }
 
     @GetMapping("/{id}")
-    public Optional<Customer> findById(@PathVariable Long id) {
-
-        return customerService.findById(id);
-
+    public ResponseEntity<Customer> findById(@PathVariable Long id) {
+        return customerService.findById(id)
+                .map(ResponseEntity::ok)
+                .orElse(ResponseEntity.notFound().build());
     }
 
     @PostMapping()
