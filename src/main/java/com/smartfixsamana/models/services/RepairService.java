@@ -85,6 +85,10 @@ public class RepairService {
      * Updates only the labor cost for a repair.
      */
     public Repair updateLaborCost(Long id, Double laborCost) {
+        if (laborCost != null && laborCost < 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "El costo de mano de obra no puede ser negativo");
+        }
         Repair repair = iRepairRepository.findById(id)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Reparación no encontrada"));
         repair.setLaborCost(laborCost != null ? laborCost : 0.0);
