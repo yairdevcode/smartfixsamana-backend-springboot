@@ -1,17 +1,58 @@
-name: 🚀 Deploy Backend to Hetzner
+name: 🚀 Pruebas y despliegue del backend
+
+# Flujo ajustado en GA11-AA3-EV01:
+#   1. Las pruebas corren en cada push y en cada pull request, en cualquier rama.
+#   2. El despliegue solo ocurre en master y solo si las pruebas pasaron.
+#   3. Antes de actualizar el servidor se guarda el commit anterior y un respaldo de la base de datos.
+#      Si el respaldo falla, el despliegue se detiene (set -e).
+#   4. Después del despliegue, una prueba de humo revisa la API pública.
+#      Si la prueba de humo falla, el servidor vuelve al commit anterior.
+#   5. Si todo pasa, el commit desplegado queda marcado con una etiqueta prod-AAAAMMDD-HHMM.
 
 on:
   push:
+    branches: ['**']
+  pull_request:
     branches: [master]
 
+env:
+  API_URL: https://www.smartfixsamana.com/api
+
 jobs:
-  deploy:
+  test:
+    name: 🧪 Pruebas automatizadas
     runs-on: ubuntu-latest
     steps:
       - name: 📥 Checkout
         uses: actions/checkout@v4
 
-      - name: 🚀 Deploy
+      - name: ☕ Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: 🧪 Ejecutar pruebas (H2 en memoria, sin MySQL)
+        run: |
+          chmod +x mvnw
+          ./mvnw -B test
+
+      - name: 📄 Guardar reportes de pruebas
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reportes-surefire
+          path: target/surefire-reports/
+          retention-days: 14
+
+  deploy:
+    name: 🚀 Respaldo y despliegue
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 🚀 Respaldar y desplegar en el VPS
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.VPS_HOST }}
@@ -24,10 +65,111 @@ jobs:
             ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
             sort -u ~/.ssh/known_hosts -o ~/.ssh/known_hosts
             git config --global --add safe.directory /opt/smartfix/backend
+
+            # 1) Guardar el commit que está en producción para poder revertir
+            cd /opt/smartfix/backend
+            git rev-parse HEAD > /opt/smartfix/backend_prev_commit
+            echo "Commit anterior: $(cat /opt/smartfix/backend_prev_commit)"
+
+            # 2) Respaldo de la base de datos (sin respaldo no hay despliegue)
+            cd /opt/smartfix
+            DB_SERVICE=$(docker compose ps --format '{{.Service}} {{.Image}}' | awk '$2 ~ /mysql/ {print $1; exit}')
+            if [ -z "$DB_SERVICE" ]; then
+              echo "❌ No se encontró un servicio MySQL en docker compose. Despliegue cancelado."
+              exit 1
+            fi
+            mkdir -p /opt/smartfix/backups
+            BACKUP=/opt/smartfix/backups/smartfix_$(date +%Y%m%d_%H%M%S).sql.gz
+            docker compose exec -T "$DB_SERVICE" sh -c \
+              'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysqldump -uroot --single-transaction --routines --triggers --databases "${MYSQL_DATABASE:-smartfix_samana}"' \
+              | gzip > "$BACKUP"
+            # mysqldump escribe "-- Dump completed" al final solo si terminó bien
+            if ! gzip -dc "$BACKUP" | tail -n 1 | grep -q "Dump completed"; then
+              echo "❌ El respaldo está vacío o incompleto. Despliegue cancelado."
+              rm -f "$BACKUP"
+              exit 1
+            fi
+            echo "✅ Respaldo creado: $BACKUP ($(du -h "$BACKUP" | cut -f1))"
+            # Conservar solo los 7 respaldos más recientes
+            ls -1t /opt/smartfix/backups/smartfix_*.sql.gz | tail -n +8 | xargs -r rm -f
+
+            # 3) Actualizar código y reconstruir el contenedor
             cd /opt/smartfix/backend
             git pull origin master
             cd /opt/smartfix
             docker compose up -d --build app_smartfixsamana
             docker image prune -f
-            echo "✅ Backend deployed!"
             docker compose ps
+
+  smoke:
+    name: 💨 Prueba de humo en producción
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: 💨 Verificar la API desplegada
+        run: |
+          # Spring Boot tarda en arrancar: se reintenta hasta 3 minutos.
+          # GET /customers/1 sin token debe responder 401 con WWW-Authenticate (DEF-001 y DEF-010).
+          # Un 502 o 504 significa que nginx no encuentra el backend.
+          for i in $(seq 1 18); do
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' "$API_URL/customers/1" || true)
+            echo "Intento $i: HTTP $CODE"
+            if [ "$CODE" = "401" ]; then break; fi
+            sleep 10
+          done
+          if [ "$CODE" != "401" ]; then
+            echo "❌ La API no respondió 401 en /customers/1"
+            exit 1
+          fi
+          curl -s -D - -o /dev/null "$API_URL/customers/1" | grep -qi '^www-authenticate: bearer' \
+            || { echo "❌ Falta la cabecera WWW-Authenticate"; exit 1; }
+
+          # Login con credenciales inexistentes: 401 confirma que la API consulta la base de datos
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$API_URL/auth/login" \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"humo-ci-inexistente","password":"no-valida"}')
+          echo "Login inválido: HTTP $CODE"
+          [ "$CODE" = "401" ] || { echo "❌ El login no respondió 401"; exit 1; }
+          echo "✅ Prueba de humo superada"
+
+  tag:
+    name: 🏷️ Etiqueta de versión
+    needs: smoke
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v4
+
+      - name: 🏷️ Marcar el commit desplegado
+        run: |
+          # Deja en el repositorio qué versión quedó en producción y cuándo
+          TAG="prod-$(TZ=America/Bogota date +%Y%m%d-%H%M)"
+          git tag "$TAG"
+          git push origin "$TAG"
+          echo "Versión desplegada: $TAG"
+
+  rollback:
+    name: ⏪ Reversión automática
+    needs: [deploy, smoke]
+    # Solo si el despliegue empezó (no cuando fallan las pruebas de otra rama)
+    if: failure() && needs.deploy.result != 'skipped'
+    runs-on: ubuntu-latest
+    steps:
+      - name: ⏪ Volver al commit anterior
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            set -e
+            PREV=$(cat /opt/smartfix/backend_prev_commit)
+            echo "Revirtiendo a $PREV"
+            cd /opt/smartfix/backend
+            git reset --hard "$PREV"
+            cd /opt/smartfix
+            docker compose up -d --build app_smartfixsamana
+            docker compose ps
+            echo "⚠️ Se restauró el código anterior. La base de datos no se tocó; el respaldo está en /opt/smartfix/backups"
