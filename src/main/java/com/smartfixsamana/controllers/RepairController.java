@@ -3,7 +3,6 @@ package com.smartfixsamana.controllers;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
 
 import org.springframework.data.domain.Page;
@@ -42,8 +41,10 @@ public class RepairController {
     }
 
     @GetMapping("/{id}")
-    public Optional<Repair> getById(@PathVariable Long id) {
-        return repairService.getById(id);
+    public ResponseEntity<Repair> getById(@PathVariable Long id) {
+        return repairService.getById(id)
+                .map(ResponseEntity::ok)
+                .orElse(ResponseEntity.notFound().build());
     }
 
     @PostMapping
@@ -56,7 +57,11 @@ public class RepairController {
     }
 
     @PutMapping("/{id}")
-    public ResponseEntity<Repair> update(@PathVariable Long id, @RequestBody RepairDTO repairDTO) {
+    public ResponseEntity<?> update(@PathVariable Long id, @Valid @RequestBody RepairDTO repairDTO,
+                                    BindingResult bindingResult) {
+        if (bindingResult.hasErrors()) {
+            return validation(bindingResult);
+        }
         Repair updateRepair = repairService.update(id, repairDTO);
         return ResponseEntity.ok(updateRepair);
     }

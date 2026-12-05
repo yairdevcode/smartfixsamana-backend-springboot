@@ -3,7 +3,6 @@ package com.smartfixsamana.controllers;
 import java.util.List;
 import java.util.Map;
 import java.util.HashMap;
-import java.util.Optional;
 
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -48,10 +47,10 @@ public class PhoneController {
     }
 
     @GetMapping("/{id}")
-    public Optional<Phone> findPhoneById(@PathVariable Long id) {
-
-        return phoneService.findById(id);
-
+    public ResponseEntity<Phone> findPhoneById(@PathVariable Long id) {
+        return phoneService.findById(id)
+                .map(ResponseEntity::ok)
+                .orElse(ResponseEntity.notFound().build());
     }
 
     @PostMapping()
@@ -64,7 +63,7 @@ public class PhoneController {
     }
 
     @PutMapping("/{id}")
-    public ResponseEntity<?> update(@Valid @PathVariable Long id, @RequestBody Phone updatePhone,
+    public ResponseEntity<?> update(@PathVariable Long id, @Valid @RequestBody Phone updatePhone,
             BindingResult bindingResult) {
         if (bindingResult.hasErrors()) {
             return validation(bindingResult);
